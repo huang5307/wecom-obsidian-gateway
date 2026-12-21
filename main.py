@@ -145,3 +145,7 @@ async def handle_callback(request: Request, msg_signature: str, timestamp: str, 
 
 from routes_api import register_api_routes
 register_api_routes(app, storage, config)
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8080)

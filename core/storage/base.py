@@ -33,7 +33,7 @@ class BaseStorage(ABC):
         pass
 
     @abstractmethod
-    def save_attachment(self, filename: str, file_bytes: bytes, content_type: Optional[str] = None) -> str:
+    def save_attachment(self, filename: str, file_bytes: bytes, content_type: Optional[str] = None, target_folder: Optional[str] = None) -> str:
         """将附件/配图统一存入 Attachments/ 目录，返回保存后的文件名"""
         pass
 

@@ -92,17 +92,32 @@ class R2Storage(BaseStorage):
         "9": "9-稍后处理", "9-稍后处理": "9-稍后处理", "稍后处理": "9-稍后处理",
     }
 
+    ALLOWED_FOLDER_SET = {
+        "1-信息收集",
+        "2-价值信息",
+        "3-设计实施",
+        "4-商务管理",
+        "5-生活随笔",
+        "6-内容记录",
+        "9-稍后处理",
+    }
+
     def resolve_folder(self, instruction: str) -> tuple:
         if not instruction or not isinstance(instruction, str):
             return "1-信息收集", ""
         ins = instruction.strip().strip("/").strip()
-        # 铁律：未解析变量或非法字符，绝对强制收敛为 1-信息收集
-        if "{" in ins or "}" in ins:
+        # 铁律：未解析变量、路径穿越或非法字符，绝对强制收敛为 1-信息收集
+        if not ins or "{" in ins or "}" in ins or ".." in ins or "\\" in ins:
             return "1-信息收集", ""
         if ins in self.VALID_DIRECTORIES:
             return self.VALID_DIRECTORIES[ins], ""
+        alias_map = getattr(self, "_alias_map", {}) or {}
+        alias_target = alias_map.get(ins) or alias_map.get(ins.lower())
+        if alias_target in self.ALLOWED_FOLDER_SET:
+            return alias_target, ""
+        # 兼容带 emoji 前缀的完整目录名（例如 "🛠️ 3-设计实施"），禁止裸数字子串误匹配
         for k, v in self.VALID_DIRECTORIES.items():
-            if k in ins or ins in v:
+            if len(k) >= 4 and k in ins:
                 return v, ""
         return "1-信息收集", ""
 
@@ -189,6 +204,7 @@ class R2Storage(BaseStorage):
             key = f"{folder}/{clean_name}" if folder else clean_name
         else:
             key = f"{folder}/Attachments/{clean_name}" if folder else f"Attachments/{clean_name}"
+        extra = {"ContentType": content_type} if content_type else {}
         self.s3_client.put_object(
             Bucket=self.bucket_name,
             Key=key,
@@ -242,6 +258,7 @@ processing_status: "pending"
         routing_status: str = "normal",
         title_source: str = "user_provided"
     ) -> Dict[str, Any]:
+        target_folder = self.sanitize_folder(target_folder)
         final_base_name = base_name
         if self.check_conflict(target_folder, final_base_name, ext):
             suffix = datetime.now().strftime("_%Y%m%d_%H%M%S")
@@ -263,6 +280,7 @@ processing_status: "pending"
                 "key": md_key,
                 "attachment_key": None,
                 "folder": target_folder,
+                "base_name": final_base_name,
                 "filename": f"{final_base_name}.md"
             }
 

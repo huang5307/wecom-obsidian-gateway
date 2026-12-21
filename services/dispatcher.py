@@ -155,7 +155,12 @@ class MessageDispatcher:
     async def _archive_url_content(self, url: str, fallback_title: str, explicit_name: str | None,
                                    target_folder: str, routing_status: str, msg_kfid: str, external_userid: str):
         await self.client.send_text_message(msg_kfid, external_userid, "⏳ 正在抓取正文及配图并转换 Markdown...")
-        parsed = await fetch_url_to_markdown(url, fallback_title=fallback_title, storage=self.storage)
+        parsed = await fetch_url_to_markdown(
+            url,
+            fallback_title=fallback_title,
+            storage=self.storage,
+            target_folder=target_folder
+        )
 
         # 过滤微信自动生成的无效伪标题
         crawled_title = parsed.get("title", "").strip()
@@ -539,7 +544,7 @@ class MessageDispatcher:
             )
 
             self.pending_mgr.clear_pending(external_userid)
-            saved_name = upload_res.get("base_name", final_base_name)
+            saved_name = upload_res.get("base_name", new_base_name)
             att_name = f"{saved_name}.{ext}" if ext else saved_name
             reply_text = (
                 f"✅ 已保存\n"

@@ -1,12 +1,19 @@
-from services.wechat_cleaner import parse_wechat_to_markdown
-import lxml.html
+import asyncio
+import html as html_module
+import logging
 import re
 import time
-import logging
-import asyncio
+
 import httpx
 import trafilatura
+from bs4 import BeautifulSoup
+
 from core.storage.base import BaseStorage
+from services.wechat_cleaner import (
+    extract_wechat_article,
+    finalize_wechat_markdown,
+    strip_zero_width,
+)
 
 logger = logging.getLogger("services.url_archiver")
 
@@ -19,6 +26,8 @@ DEFAULT_HEADERS = {
 }
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"'()]+")
+MAX_IMAGES = 60
+
 
 def extract_first_url(text: str) -> tuple[str | None, str]:
     match = URL_REGEX.search(text)
@@ -29,93 +38,181 @@ def extract_first_url(text: str) -> tuple[str | None, str]:
     remaining_text = re.sub(r"\s+", " ", remaining_text).strip()
     return url, remaining_text
 
-async def _download_and_store_image(http_client: httpx.AsyncClient, img_url: str, page_url: str,
-                                   safe_title: str, index: int, storage: BaseStorage) -> tuple[str | None, str | None]:
+
+def _yaml_scalar(value: str) -> str:
+    """Format a scalar value safely for Obsidian YAML frontmatter."""
+    clean = strip_zero_width(str(value or "")).replace("\r", " ").replace("\n", " ").strip()
+    if not clean:
+        return '""'
+    # Quote strings containing YAML special syntax or leading/trailing markers
+    needs_quote = bool(
+        re.search(r'[:#\[\]{}&*!|>\'"%@`]|^\s|\s$|^(?:true|false|null|yes|no|on|off|~)$', clean, re.IGNORECASE)
+    )
+    if needs_quote:
+        escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return clean
+
+
+def _build_frontmatter(title: str, author: str, source_url: str, saved_at: str, published: str = "") -> str:
+    lines = [
+        "---",
+        f"title: {_yaml_scalar(title)}",
+        f"author: {_yaml_scalar(author)}",
+        f"source: {_yaml_scalar(source_url)}",
+        f"saved_at: {saved_at}",
+    ]
+    if published:
+        lines.append(f"published: {_yaml_scalar(published)}")
+    lines.append("---")
+    return "\n".join(lines) + "\n\n"
+
+
+def _guess_image_ext(img_url: str, content_type: str) -> str:
+    ct = (content_type or "").lower()
+    url_l = (img_url or "").lower()
+    if "png" in ct or "wx_fmt=png" in url_l or url_l.split("?")[0].endswith(".png"):
+        return "png"
+    if "webp" in ct or "wx_fmt=webp" in url_l or url_l.split("?")[0].endswith(".webp"):
+        return "webp"
+    if "gif" in ct or "wx_fmt=gif" in url_l or url_l.split("?")[0].endswith(".gif"):
+        return "gif"
+    if "svg" in ct or "wx_fmt=svg" in url_l or url_l.split("?")[0].endswith(".svg"):
+        return "svg"
+    return "jpg"
+
+
+async def _download_and_store_image(
+    http_client: httpx.AsyncClient,
+    img_url: str,
+    page_url: str,
+    safe_title: str,
+    index: int,
+    storage: BaseStorage,
+    target_folder: str | None = None,
+) -> tuple[str, str | None]:
     try:
         headers = {
             "User-Agent": DEFAULT_HEADERS["User-Agent"],
-            "Referer": page_url
+            "Referer": page_url,
         }
         resp = await http_client.get(img_url, headers=headers, timeout=15.0)
-        if resp.status_code != 200:
-            return None, None
+        if resp.status_code != 200 or not resp.content:
+            return img_url, None
 
         content_type = resp.headers.get("content-type", "").lower()
-        ext = "jpg"
-        if "png" in content_type or "wx_fmt=png" in img_url:
-            ext = "png"
-        elif "webp" in content_type or "wx_fmt=webp" in img_url:
-            ext = "webp"
-        elif "gif" in content_type or "wx_fmt=gif" in img_url:
-            ext = "gif"
-        elif "jpeg" in content_type or "jpg" in content_type:
-            ext = "jpg"
+        if "text/html" in content_type or "application/json" in content_type:
+            return img_url, None
 
+        ext = _guess_image_ext(img_url, content_type)
         img_filename = f"{safe_title}_{index:02d}.{ext}"
 
         loop = asyncio.get_running_loop()
-        saved_name = await loop.run_in_executor(
-            None,
-            lambda: storage.save_attachment(img_filename, resp.content, content_type)
-        )
+
+        def _save():
+            if target_folder is not None:
+                try:
+                    return storage.save_attachment(
+                        img_filename,
+                        resp.content,
+                        content_type,
+                        target_folder=target_folder,
+                    )
+                except TypeError:
+                    pass
+            return storage.save_attachment(img_filename, resp.content, content_type)
+
+        saved_name = await loop.run_in_executor(None, _save)
         return img_url, saved_name
     except Exception as e:
         logger.warning(f"转存图片异常: {e} - {img_url}")
-        return None, None
+        return img_url, None
 
 
 def _extract_html_title(html_content: str) -> str:
-    import html as html_module
-    # 1. og:title（覆盖微信文章、主流媒体与各大网站）
-    for m in re.finditer(r'<meta[^>]+content="([^"]+)"', html_content, re.IGNORECASE):
-        tag = m.group(0)
-        if 'property="og:title"' in tag or "property='og:title'" in tag:
-            t = html_module.unescape(m.group(1)).strip()
-            if t and "参数错误" not in t:
-                return t
+    soup = BeautifulSoup(html_content, "lxml")
+    meta = soup.find("meta", attrs={"property": "og:title"})
+    if meta and meta.get("content"):
+        t = strip_zero_width(html_module.unescape(meta["content"])).strip()
+        if t and "参数错误" not in t:
+            return t
 
-    # 2. 微信正文 h1 标题
-    m = re.search(r'<h1[^>]*id="activity-name"[^>]*>(.*?)</h1>', html_content, re.DOTALL | re.IGNORECASE)
-    if m:
-        t = html_module.unescape(re.sub(r'<[^>]+>', '', m.group(1))).strip()
+    h1 = soup.select_one("#activity-name")
+    if h1:
+        t = strip_zero_width(h1.get_text()).strip()
         if t:
             return t
 
-    # 3. 通用 HTML title 标签（覆盖 GitHub、文档等通用网页）
-    m = re.search(r'<title[^>]*>(.*?)</title>', html_content, re.DOTALL | re.IGNORECASE)
-    if m:
-        t = html_module.unescape(re.sub(r'<[^>]+>', '', m.group(1))).strip()
+    if soup.title:
+        t = strip_zero_width(soup.title.get_text()).strip()
         if t and "参数错误" not in t:
             return t
 
     return ""
 
 
-def _clean_wechat_html(html: str, url: str) -> str:
-    if "mp.weixin.qq.com" not in url and 'id="js_content"' not in html:
-        return html
-    try:
-        doc = lxml.html.fromstring(html)
-        js = doc.xpath('//div[@id="js_content"]')
-        if not js:
-            return html
-        node = js[0]
-        for bad in node.xpath('.//script | .//style'):
-            bad.drop_tree()
-        for bad in node.xpath('.//*[contains(text(), "在小说阅读器") or contains(text(), "沉浸阅读")]'):
-            bad.drop_tree()
-        for img in node.xpath('.//img'):
-            src = img.get('data-src') or img.get('src')
-            if src and src.startswith('http'):
-                img.set('src', src)
-                if 'data-src' in img.attrib:
-                    del img.attrib['data-src']
-        return f"<html><body>{lxml.html.tostring(node, encoding='utf-8').decode('utf-8')}</body></html>"
-    except Exception:
-        return html
+async def _localize_image_urls(
+    urls: list[str],
+    page_url: str,
+    safe_title: str,
+    storage: BaseStorage | None,
+    target_folder: str | None,
+) -> dict[str, str]:
+    """Download unique image URLs concurrently and map URL -> saved filename."""
+    url_to_saved: dict[str, str] = {}
+    if not storage or not urls:
+        return url_to_saved
 
-async def fetch_url_to_markdown(url: str, fallback_title: str = "", storage: BaseStorage = None, r2_adapter=None, **kwargs) -> dict:
+    unique_urls: list[str] = []
+    seen = set()
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            unique_urls.append(u)
+        if len(unique_urls) >= MAX_IMAGES:
+            break
+
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as http_client:
+        tasks = [
+            _download_and_store_image(
+                http_client=http_client,
+                img_url=u,
+                page_url=page_url,
+                safe_title=safe_title,
+                index=idx + 1,
+                storage=storage,
+                target_folder=target_folder,
+            )
+            for idx, u in enumerate(unique_urls)
+        ]
+        results = await asyncio.gather(*tasks)
+
+    for orig_url, saved_name in results:
+        if saved_name:
+            url_to_saved[orig_url] = saved_name
+    return url_to_saved
+
+
+def _safe_filename_stem(title: str) -> str:
+    stem = re.sub(r'[\r\n\t\\/:*?"<>| ]+', "_", strip_zero_width(title)).strip("_")
+    return stem or "网页归档"
+
+
+async def fetch_url_to_markdown(
+    url: str,
+    fallback_title: str = "",
+    storage: BaseStorage = None,
+    r2_adapter=None,
+    target_folder: str | None = None,
+    **kwargs,
+) -> dict:
     storage = storage or r2_adapter
+    resolved_folder = None
+    if storage and target_folder is not None and hasattr(storage, "resolve_folder"):
+        resolved_folder, _ = storage.resolve_folder(target_folder)
+    elif target_folder is not None:
+        resolved_folder = target_folder
+
     html_content = ""
     try:
         async with httpx.AsyncClient(timeout=25.0, follow_redirects=True, headers=DEFAULT_HEADERS) as client:
@@ -125,76 +222,120 @@ async def fetch_url_to_markdown(url: str, fallback_title: str = "", storage: Bas
     except Exception as e:
         logger.error(f"抓取网页正文失败: {e} - {url}")
 
-    archive_time = time.strftime("%Y-%m-%d %H:%M:%S")
+    saved_at = time.strftime("%Y-%m-%d %H:%M")
 
     if not html_content:
         title = fallback_title or "未命名网页"
-        md_text = (
-            f"---\n"
-            f"title: \"{title}\"\n"
-            f"url: \"{url}\"\n"
-            f"created: {archive_time}\n"
-            f"source: wechat\n"
-            f"tags:\n"
-            f"  - clipping\n"
-            f"---\n\n"
-            f"# {title}\n\n"
-            f"正文抓取超时，请访问原文：\n\n[{title}]({url})\n"
+        frontmatter = _build_frontmatter(
+            title=title,
+            author="",
+            source_url=url,
+            saved_at=saved_at,
         )
+        md_text = f"{frontmatter}# {title}\n\n正文抓取超时，请访问原文：\n\n[{title}]({url})\n"
         return {"title": title, "markdown": md_text, "url": url}
 
-        # 微信公众号优先使用原生高保真提取器
-    is_wx, wx_md = parse_wechat_to_markdown(html_content)
-    if is_wx and wx_md:
-        extracted_text = wx_md
-    else:
-        extracted_text = trafilatura.extract(_clean_wechat_html(html_content, url),
+    # 1. WeChat Official Account high-fidelity pipeline (BeautifulSoup + markdownify)
+    wx_data = extract_wechat_article(html_content, fallback_title=fallback_title)
+    if wx_data.get("is_wechat") and wx_data.get("markdown"):
+        final_title = wx_data["title"]
+        author = wx_data["author"]
+        published = wx_data["published"]
+        safe_title = _safe_filename_stem(final_title)
+
+        img_urls = [item["url"] for item in wx_data["images"]]
+        url_to_saved = await _localize_image_urls(
+            urls=img_urls,
+            page_url=url,
+            safe_title=safe_title,
+            storage=storage,
+            target_folder=resolved_folder,
+        )
+
+        image_replacements = []
+        for item in wx_data["images"]:
+            saved_name = url_to_saved.get(item["url"])
+            if saved_name:
+                image_replacements.append((item["placeholder"], f"![](Attachments/{saved_name})"))
+            else:
+                image_replacements.append((item["placeholder"], f"![]({item['url']})"))
+
+        body_text = finalize_wechat_markdown(
+            body_md=wx_data["markdown"],
+            code_blocks=wx_data["code_blocks"],
+            image_replacements=image_replacements,
+        )
+        frontmatter = _build_frontmatter(
+            title=final_title,
+            author=author,
+            source_url=url,
+            saved_at=saved_at,
+            published=published,
+        )
+        return {
+            "title": final_title,
+            "author": author,
+            "published": published,
+            "markdown": f"{frontmatter}# {final_title}\n\n{body_text}\n",
+            "url": url,
+        }
+
+    # 2. Fallback pipeline for non-WeChat web pages
+    extracted_text = trafilatura.extract(
+        html_content,
         output_format="markdown",
         include_links=True,
         include_images=True,
-        favor_recall=True
-        )
+        favor_recall=True,
+    )
     metadata = trafilatura.extract_metadata(html_content)
 
     final_title = ""
-    if metadata and metadata.title:
-        final_title = metadata.title.strip()
+    author = ""
+    published = ""
+    if metadata:
+        if metadata.title:
+            final_title = strip_zero_width(metadata.title).strip()
+        if metadata.author:
+            author = strip_zero_width(metadata.author).strip()
+        if metadata.date:
+            published = strip_zero_width(metadata.date).strip()
     if not final_title:
-        final_title = fallback_title or "未命名网页"
+        final_title = _extract_html_title(html_content) or fallback_title or "未命名网页"
 
-    body_text = extracted_text if extracted_text else "（未能提取到正文文本）"
-    safe_title = re.sub(r'[\r\n\t\\/:*?"<>| ]+', '_', final_title).strip('_') or "网页归档"
+    body_text = strip_zero_width(extracted_text) if extracted_text else "（未能提取到正文文本）"
+    safe_title = _safe_filename_stem(final_title)
 
-    if storage:
-        img_matches = list(re.finditer(r"!\[(.*?)\]\((https?://[^)\s]+)\)", body_text))
-        if img_matches:
-            target_matches = img_matches[:25]
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as http_client:
-                tasks = [
-                    _download_and_store_image(http_client, m.group(2), url, safe_title, idx + 1, storage)
-                    for idx, m in enumerate(target_matches)
-                ]
-                results = await asyncio.gather(*tasks)
+    img_matches = list(re.finditer(r"!\[(.*?)\]\((https?://[^)\s]+)\)", body_text))
+    if storage and img_matches:
+        img_urls = [m.group(2) for m in img_matches]
+        url_to_saved = await _localize_image_urls(
+            urls=img_urls,
+            page_url=url,
+            safe_title=safe_title,
+            storage=storage,
+            target_folder=resolved_folder,
+        )
+        for old_url, new_filename in url_to_saved.items():
+            escaped_url = re.escape(old_url)
+            body_text = re.sub(
+                rf"!\[(.*?)\]\({escaped_url}\)",
+                rf"![](Attachments/{new_filename})",
+                body_text,
+            )
 
-            for old_url, new_filename in results:
-                if old_url and new_filename:
-                    escaped_url = re.escape(old_url)
-                    body_text = re.sub(rf"!\[(.*?)\]\({escaped_url}\)", rf"![[{new_filename}]]", body_text)
-
-    safe_yaml_title = final_title.replace('"', '\\"')
-    frontmatter = (
-        f"---\n"
-        f"title: \"{safe_yaml_title}\"\n"
-        f"url: \"{url}\"\n"
-        f"created: {archive_time}\n"
-        f"source: wechat\n"
-        f"tags:\n"
-        f"  - clipping\n"
-        f"---\n\n"
-        f"# {final_title}\n\n"
+    body_text = re.sub(r"\n{3,}", "\n\n", body_text).strip()
+    frontmatter = _build_frontmatter(
+        title=final_title,
+        author=author,
+        source_url=url,
+        saved_at=saved_at,
+        published=published,
     )
     return {
         "title": final_title,
-        "markdown": frontmatter + body_text,
-        "url": url
+        "author": author,
+        "published": published,
+        "markdown": f"{frontmatter}# {final_title}\n\n{body_text}\n",
+        "url": url,
     }

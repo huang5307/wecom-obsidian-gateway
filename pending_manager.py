@@ -2,8 +2,8 @@ import json
 import os
 import time
 
-PENDING_FILE = "pending_tasks.json"
-TEMP_DIR = "/root/wecom-archive/temp_quarantine"
+PENDING_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pending_tasks.json")
+TEMP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp_quarantine")
 os.makedirs(TEMP_DIR, exist_ok=True)
 
 class PendingManager:
