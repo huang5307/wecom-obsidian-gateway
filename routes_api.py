@@ -20,6 +20,9 @@ async def _bg(c, ins, st):
     try:
         if url:
             doc = await fetch_url_to_markdown(url=url, storage=st, target_folder=target_f)
+            if doc.get("blocked"):
+                logger.warning(f"跳过保存被拦截的链接 ({doc.get('block_reason')}): {url}")
+                return
             t = re.sub(r'[\s\\/:*?"<>|]+', '_', doc.get("title") or "网页归档").strip('_') or "网页归档"
             st.upload_archive(target_folder=target_f, base_name=t, ext="md", file_bytes=doc["markdown"].encode("utf-8"), original_filename=f"{t}.md")
             logger.info(f"归档成功: {t}")

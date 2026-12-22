@@ -12,6 +12,7 @@ from core.storage.base import BaseStorage
 from services.wechat_cleaner import (
     extract_wechat_article,
     finalize_wechat_markdown,
+    is_wechat_captcha_page,
     strip_zero_width,
 )
 
@@ -25,18 +26,35 @@ DEFAULT_HEADERS = {
     )
 }
 
-URL_REGEX = re.compile(r"https?://[^\s<>\"'()]+")
+URL_REGEX = re.compile(r"https?://[^\s<>\"'()，。、；！？」』）】]+")
 MAX_IMAGES = 60
 
 
+def extract_urls(text: str) -> tuple[list[str], str]:
+    """Extract all unique URLs in order from single- or multi-line text, plus remaining text."""
+    if not text:
+        return [], ""
+    urls: list[str] = []
+    seen: set[str] = set()
+    pieces: list[str] = []
+    last_end = 0
+    for match in URL_REGEX.finditer(text):
+        pieces.append(text[last_end:match.start()])
+        raw_url = match.group(0).rstrip(".,;:!?")
+        if raw_url and raw_url not in seen:
+            seen.add(raw_url)
+            urls.append(raw_url)
+        last_end = match.end()
+    pieces.append(text[last_end:])
+    remaining = re.sub(r"\s+", " ", " ".join(pieces)).strip()
+    return urls, remaining
+
+
 def extract_first_url(text: str) -> tuple[str | None, str]:
-    match = URL_REGEX.search(text)
-    if not match:
+    urls, remaining_text = extract_urls(text)
+    if not urls:
         return None, text
-    url = match.group(0)
-    remaining_text = (text[:match.start()] + " " + text[match.end():]).strip()
-    remaining_text = re.sub(r"\s+", " ", remaining_text).strip()
-    return url, remaining_text
+    return urls[0], remaining_text
 
 
 def _yaml_scalar(value: str) -> str:
@@ -214,15 +232,28 @@ async def fetch_url_to_markdown(
         resolved_folder = target_folder
 
     html_content = ""
+    final_url = url
     try:
         async with httpx.AsyncClient(timeout=25.0, follow_redirects=True, headers=DEFAULT_HEADERS) as client:
             resp = await client.get(url)
+            final_url = str(resp.url)
             if resp.status_code == 200:
                 html_content = resp.text
     except Exception as e:
         logger.error(f"抓取网页正文失败: {e} - {url}")
 
     saved_at = time.strftime("%Y-%m-%d %H:%M")
+
+    # Detect WeChat verification / captcha gate before saving anything
+    if is_wechat_captcha_page(html_content, final_url=final_url):
+        logger.warning(f"微信触发环境验证拦截，放弃写入垃圾笔记: {url} (final={final_url[:120]})")
+        return {
+            "title": fallback_title or "微信验证拦截",
+            "markdown": "",
+            "url": url,
+            "blocked": True,
+            "block_reason": "wechat_captcha",
+        }
 
     if not html_content:
         title = fallback_title or "未命名网页"
@@ -276,7 +307,7 @@ async def fetch_url_to_markdown(
             "title": final_title,
             "author": author,
             "published": published,
-            "markdown": f"{frontmatter}# {final_title}\n\n{body_text}\n",
+            "markdown": f"{frontmatter}{body_text}\n",
             "url": url,
         }
 

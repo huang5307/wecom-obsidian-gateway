@@ -8,14 +8,35 @@ from markdownify import MarkdownConverter
 
 ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u200e\u200f\ufeff\u2060]")
 HIDDEN_STYLE_RE = re.compile(
-    r"(?:display\s*:\s*none"
+    r"(?:^|;)\s*(?:"
+    r"display\s*:\s*none"
     r"|visibility\s*:\s*hidden"
-    r"|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)"
-    r"|font-size\s*:\s*0(?:px|em|rem|%)?(?:\s*;|\s*$)"
-    r"|height\s*:\s*0(?:px)?(?:\s*;|\s*$)"
-    r"|width\s*:\s*0(?:px)?(?:\s*;|\s*$))",
+    r"|opacity\s*:\s*0(?:\.0+)?"
+    r"|font-size\s*:\s*0(?:px|em|rem|%)?"
+    r"|height\s*:\s*0(?:px|em|rem|%)?"
+    r"|width\s*:\s*0(?:px|em|rem|%)?"
+    r")\s*(?:;|$)",
     re.IGNORECASE,
 )
+
+CAPTCHA_URL_MARKERS = ("wappoc_appmsgcaptcha", "/mp/verify", "verify_user")
+CAPTCHA_TEXT_MARKERS = ("当前环境异常，完成验证后即可继续访问", "环境异常")
+
+
+def is_wechat_captcha_page(html: str, final_url: str = "") -> bool:
+    """Detect WeChat anti-bot verification pages so we never save garbage notes."""
+    url_l = (final_url or "").lower()
+    if any(m in url_l for m in CAPTCHA_URL_MARKERS):
+        return True
+    if not html:
+        return False
+    if "当前环境异常，完成验证后即可继续访问" in html:
+        return True
+    if "wappoc_appmsgcaptcha" in html:
+        return True
+    if re.search(r"<title[^>]*>\s*环境异常\s*</title>", html):
+        return True
+    return False
 
 BLOCK_TAGS = {
     "p", "div", "section", "article", "header", "footer", "main", "aside",
@@ -304,15 +325,105 @@ def _clean_markdown_text(text: str) -> str:
     return cleaned.strip()
 
 
+def _unescape_js_string(value: str) -> str:
+    """Decode common WeChat JS string escapes (\\x26, \\x0a, \\u0026, \\/) and HTML entities."""
+    if not value:
+        return ""
+    s = value.replace("\\/", "/").replace('\\"', '"').replace("\\'", "'")
+    s = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
+    s = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), s)
+    # Handle double-escaped HTML entities inside WeChat meta/JS fields
+    for _ in range(2):
+        unesc = html_module.unescape(s)
+        if unesc == s:
+            break
+        s = unesc
+    return s
+
+
+def _extract_image_detail_article(html: str, soup: BeautifulSoup, fallback_title: str = "") -> dict[str, Any]:
+    """
+    Parse WeChat '小绿书 / 图文笔记' (t=pages/image_detail) pages where images live
+    inside JS picture_page_info_list rather than <img> tags in #js_content.
+    """
+    block_match = re.search(r"picture_page_info_list\s*=\s*\[(.*?)\]\s*(?:;|,|\n)", html, re.DOTALL)
+    raw_urls: list[str] = []
+    if block_match:
+        block = block_match.group(1)
+        for m in re.finditer(r"cdn_url\s*:\s*(?:JsDecode\()?\s*['\"]([^'\"]+)['\"]", block):
+            u = _normalize_img_url(_unescape_js_string(m.group(1)))
+            if u and u not in raw_urls:
+                raw_urls.append(u)
+        # Fallback for quoted JSON keys: "cdn_url": "https://..."
+        if not raw_urls:
+            for m in re.finditer(r'"(?:cdn_url|url)"\s*:\s*"(https?:[^"]+qpic\.cn[^"]*)"', block):
+                u = _normalize_img_url(_unescape_js_string(m.group(1)))
+                if u and u not in raw_urls:
+                    raw_urls.append(u)
+
+    if not raw_urls:
+        return {"is_wechat": False}
+
+    meta = extract_wechat_metadata(html, soup=soup, fallback_title=fallback_title)
+
+    # Extract caption / description from JS msg_desc or og:description
+    caption = ""
+    m_desc = re.search(r'var\s+msg_desc\s*=\s*(?:htmlDecode\()?\s*["\']([^"\']*)["\']', html)
+    if m_desc:
+        caption = _unescape_js_string(m_desc.group(1))
+    if not caption:
+        for attr in ({"property": "og:description"}, {"name": "description"}):
+            meta_el = soup.find("meta", attrs=attr)
+            if meta_el and meta_el.get("content"):
+                caption = _unescape_js_string(str(meta_el["content"]))
+                break
+
+    # Strip embedded HTML tags (e.g. wx_topic_link anchors) while keeping inner hashtag text
+    if "<" in caption and ">" in caption:
+        caption = BeautifulSoup(caption, "lxml").get_text()
+    caption = strip_zero_width(caption).replace("\r\n", "\n").replace("\r", "\n")
+    caption = re.sub(r"\n{3,}", "\n\n", caption).strip()
+
+    images: list[dict[str, str]] = []
+    md_parts: list[str] = []
+    if caption:
+        md_parts.append(caption)
+    for idx, img_url in enumerate(raw_urls):
+        placeholder = f"{IMG_PLACEHOLDER_PREFIX}_{idx}__"
+        images.append({"placeholder": placeholder, "url": img_url})
+        md_parts.append(placeholder)
+
+    return {
+        "is_wechat": True,
+        "title": meta["title"],
+        "author": meta["author"],
+        "published": meta["published"],
+        "markdown": _clean_markdown_text("\n\n".join(md_parts)),
+        "images": images,
+        "code_blocks": [],
+    }
+
+
 def extract_wechat_article(html: str, fallback_title: str = "") -> dict[str, Any]:
     """
     Parse a WeChat Official Account article HTML document into structured metadata,
     Markdown body with image/code placeholders, ordered image URLs, and code blocks.
+    Also handles WeChat '小绿书 / 图文笔记' (picture_page_info_list) carousel posts.
     """
-    if not html or 'id="js_content"' not in html:
+    if not html:
         return {"is_wechat": False}
 
     soup = BeautifulSoup(html, "lxml")
+    if "picture_page_info_list" in html and (
+        "image_detail" in html or soup.find(id="js_content") is None
+    ):
+        img_detail = _extract_image_detail_article(html, soup=soup, fallback_title=fallback_title)
+        if img_detail.get("is_wechat"):
+            return img_detail
+
+    if 'id="js_content"' not in html:
+        return {"is_wechat": False}
+
     content = soup.find(id="js_content")
     if content is None:
         return {"is_wechat": False}
@@ -339,7 +450,7 @@ def extract_wechat_article(html: str, fallback_title: str = "") -> dict[str, Any
         if style and HIDDEN_STYLE_RE.search(style):
             # Guard against stripping containers that actually hold content via visibility:hidden
             if "visibility" in style.lower() and not HIDDEN_STYLE_RE.search(
-                re.sub(r"visibility\s*:\s*hidden", "", style, flags=re.IGNORECASE)
+                re.sub(r"(?:^|;)\s*visibility\s*:\s*hidden\s*(?=;|$)", ";", style, flags=re.IGNORECASE)
             ):
                 if len(strip_zero_width(el.get_text()).strip()) > 30 or el.find("img"):
                     continue

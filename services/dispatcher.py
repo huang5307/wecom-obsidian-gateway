@@ -6,7 +6,8 @@ import logging
 from instruction_parser import parse_companion_instruction
 from filename_classifier import is_meaningful_filename, split_filename
 from commands.hermes import handle_hermes_command
-from services.url_archiver import extract_first_url, fetch_url_to_markdown
+from core.storage.folder_rules import parse_folder_instruction
+from services.url_archiver import extract_urls, fetch_url_to_markdown
 
 logger = logging.getLogger("services.dispatcher")
 
@@ -16,9 +17,11 @@ class MessageDispatcher:
         self.storage = storage or r2_adapter
         self.r2 = self.storage
         self.pending_mgr = pending_manager
-        self.config = config
+        self.config = config or {}
         self.temp_dir = temp_dir
+        self.url_wait_seconds = float(self.config.get("url_wait_seconds", 20.0))
         self.active_conflicts = {}  # 用于管理同名冲突的异步响应
+        self.pending_url_batches = {}  # 按用户暂存待归档 URL 批次与滑动计时器
         os.makedirs(self.temp_dir, exist_ok=True)
 
     def cleanup_quarantine(self, max_age_hours: int = 24):
@@ -128,6 +131,134 @@ class MessageDispatcher:
                 except Exception as e:
                     logger.error(f"[文本处理异常]: {e}")
 
+    def _enqueue_url_items(
+        self,
+        external_userid: str,
+        msg_kfid: str,
+        items: list[dict],
+        hint_folder: str | None = None,
+    ):
+        """将 URL 加入该用户的等待队列并重置固定等待计时器（滑动窗口）。"""
+        if not items:
+            return
+        batch = self.pending_url_batches.get(external_userid)
+        if batch is None:
+            batch = {
+                "items": [],
+                "seen_urls": set(),
+                "hint_folder": None,
+                "msg_kfid": msg_kfid,
+                "timer_task": None,
+            }
+            self.pending_url_batches[external_userid] = batch
+        else:
+            batch["msg_kfid"] = msg_kfid or batch["msg_kfid"]
+            old_timer = batch.get("timer_task")
+            if old_timer and not old_timer.done():
+                old_timer.cancel()
+
+        for item in items:
+            url = item.get("url", "").strip()
+            if not url or url in batch["seen_urls"]:
+                continue
+            batch["seen_urls"].add(url)
+            batch["items"].append({
+                "url": url,
+                "fallback_title": item.get("fallback_title", ""),
+                "explicit_name": item.get("explicit_name"),
+                "msg_kfid": item.get("msg_kfid") or msg_kfid,
+            })
+
+        if hint_folder:
+            batch["hint_folder"] = hint_folder
+
+        logger.info(
+            f"[URL等待队列] 用户={external_userid} 当前待归档={len(batch['items'])} 条 "
+            f"| 提示目录={batch['hint_folder']} | 等待={self.url_wait_seconds:.0f}s"
+        )
+        batch["timer_task"] = asyncio.create_task(
+            self._wait_and_flush_urls(external_userid, batch)
+        )
+
+    async def _wait_and_flush_urls(self, external_userid: str, batch: dict):
+        try:
+            await asyncio.sleep(self.url_wait_seconds)
+        except asyncio.CancelledError:
+            return
+        if self.pending_url_batches.get(external_userid) is not batch:
+            return
+        await self._flush_url_batch(external_userid, override_folder=None, from_timer=True)
+
+    async def _flush_url_batch(
+        self,
+        external_userid: str,
+        override_folder: str | None = None,
+        explicit_title: str | None = None,
+        from_timer: bool = False,
+    ):
+        batch = self.pending_url_batches.pop(external_userid, None)
+        if not batch:
+            return
+        timer_task = batch.get("timer_task")
+        if not from_timer and timer_task and not timer_task.done():
+            timer_task.cancel()
+
+        items = batch.get("items", [])
+        if not items:
+            return
+
+        if explicit_title and len(items) == 1 and not items[0].get("explicit_name"):
+            items[0]["explicit_name"] = explicit_title
+
+        session_folder = self.pending_mgr.get_session_folder(external_userid)
+        raw_target = override_folder or batch.get("hint_folder") or session_folder or self.storage.default_folder
+        target_folder, routing_status = self.storage.resolve_folder(raw_target)
+        msg_kfid = batch.get("msg_kfid")
+
+        if len(items) == 1:
+            it = items[0]
+            await self._archive_url_content(
+                url=it["url"],
+                fallback_title=it.get("fallback_title", ""),
+                explicit_name=it.get("explicit_name"),
+                target_folder=target_folder,
+                routing_status=routing_status,
+                msg_kfid=it.get("msg_kfid") or msg_kfid,
+                external_userid=external_userid,
+            )
+            return
+
+        await self.client.send_text_message(
+            msg_kfid,
+            external_userid,
+            f"⏳ 正在批量抓取 {len(items)} 篇链接并归档至【{target_folder}/】...",
+        )
+        saved_lines = []
+        for it in items:
+            try:
+                saved_name = await self._archive_url_content(
+                    url=it["url"],
+                    fallback_title=it.get("fallback_title", ""),
+                    explicit_name=it.get("explicit_name"),
+                    target_folder=target_folder,
+                    routing_status=routing_status,
+                    msg_kfid=it.get("msg_kfid") or msg_kfid,
+                    external_userid=external_userid,
+                    silent=True,
+                )
+                if saved_name:
+                    saved_lines.append(f"• {saved_name}.md")
+            except Exception as e:
+                logger.error(f"[批量URL归档异常] {it['url']}: {e}")
+                saved_lines.append(f"• 失败：{it['url']}")
+
+        reply = (
+            f"✅ 批量网页已归档（共 {len(saved_lines)} 篇）\n"
+            f"📁 目录：{target_folder}/\n"
+            + "\n".join(saved_lines)
+        )
+        await self.client.send_text_message(msg_kfid, external_userid, reply)
+
     async def handle_link_archive(self, msg: dict, external_userid: str, default_kfid: str, companion_text: str = ""):
         msg_kfid = msg.get("open_kfid") or default_kfid
         await self.ensure_service_state(msg_kfid, external_userid)
@@ -139,28 +270,49 @@ class MessageDispatcher:
             return
 
         req_folder, explicit_name = parse_companion_instruction(companion_text, self.r2.alias_map)
-        session_folder = self.pending_mgr.get_session_folder(external_userid)
-        target_folder, routing_status = self.r2.resolve_folder(req_folder or session_folder)
-
-        await self._archive_url_content(
-            url=url,
-            fallback_title=card_title,
-            explicit_name=explicit_name,
-            target_folder=target_folder,
-            routing_status=routing_status,
+        self._enqueue_url_items(
+            external_userid=external_userid,
             msg_kfid=msg_kfid,
-            external_userid=external_userid
+            items=[{
+                "url": url,
+                "fallback_title": card_title,
+                "explicit_name": explicit_name,
+                "msg_kfid": msg_kfid,
+            }],
+            hint_folder=req_folder,
         )
 
-    async def _archive_url_content(self, url: str, fallback_title: str, explicit_name: str | None,
-                                   target_folder: str, routing_status: str, msg_kfid: str, external_userid: str):
-        await self.client.send_text_message(msg_kfid, external_userid, "⏳ 正在抓取正文及配图并转换 Markdown...")
+    async def _archive_url_content(
+        self,
+        url: str,
+        fallback_title: str,
+        explicit_name: str | None,
+        target_folder: str,
+        routing_status: str,
+        msg_kfid: str,
+        external_userid: str,
+        silent: bool = False,
+    ) -> str | None:
+        if not silent:
+            await self.client.send_text_message(msg_kfid, external_userid, "⏳ 正在抓取正文及配图并转换 Markdown...")
         parsed = await fetch_url_to_markdown(
             url,
             fallback_title=fallback_title,
             storage=self.storage,
             target_folder=target_folder
         )
+
+        # 微信环境验证拦截：严禁写入空白/验证码垃圾笔记，直接把原链接推回给用户手动处理
+        if parsed.get("blocked"):
+            display_title = fallback_title or parsed.get("title") or "微信文章"
+            warn_msg = (
+                f"⚠️ 无法自动抓取：{display_title}\n"
+                f"原因：微信触发环境验证拦截，已跳过保存（避免写入“环境异常”空笔记）。\n"
+                f"🔗 原文：{url}\n"
+                f"💡 请在浏览器打开并用 Obsidian Web Clipper 手动保存。"
+            )
+            await self.client.send_text_message(msg_kfid, external_userid, warn_msg)
+            return None
 
         # 过滤微信自动生成的无效伪标题
         crawled_title = parsed.get("title", "").strip()
@@ -202,7 +354,7 @@ class MessageDispatcher:
 
             if conflict_info["decision"] == "cancel":
                 await self.client.send_text_message(msg_kfid, external_userid, "已取消本次保存。")
-                return
+                return None
             elif conflict_info["decision"] == "rename":
                 final_base_name = re.sub(r'[\r\n\t\\/:*?"<>| ]+', '_', conflict_info["new_name"]).strip('_')
                 target_folder = conflict_info.get("target_folder", target_folder)
@@ -220,13 +372,15 @@ class MessageDispatcher:
         )
 
         saved_name = upload_res.get("base_name", final_base_name)
-        reply_text = (
-            f"✅ 网页已归档\n"
-            f"📁 目录：{target_folder}/\n"
-            f"📄 档案：{saved_name}.md\n"
-            f"🔗 标题：{parsed['title']}"
-        )
-        await self.client.send_text_message(msg_kfid, external_userid, reply_text)
+        if not silent:
+            reply_text = (
+                f"✅ 网页已归档\n"
+                f"📁 目录：{target_folder}/\n"
+                f"📄 档案：{saved_name}.md\n"
+                f"🔗 标题：{parsed['title']}"
+            )
+            await self.client.send_text_message(msg_kfid, external_userid, reply_text)
+        return saved_name
 
     async def handle_media_archive(self, msg: dict, external_userid: str, default_kfid: str, companion_text: str = ""):
         msg_kfid = msg.get("open_kfid") or default_kfid
@@ -351,18 +505,18 @@ class MessageDispatcher:
         if raw_text in ("/help", "帮助", "/", "help", "？", "?"):
             help_text = (
                 "📖 知识库归档网关 - 使用指南\n\n"
-                "【目录代号切换】\n"
-                "直接发送数字或简称切换当前会话目录：\n"
-                "• 1 : 1-信息收集/\n"
-                "• 2 : 2-价值信息/\n"
-                "• 3 : 3-设计实施/\n"
-                "• 4 : 4-商务管理/\n"
-                "• 5 : 5-生活随笔/\n"
-                "• 6 : 6-内容记录/\n"
-                "• 9 : 9-稍后处理/ (默认)\n"
-                "• 发送“恢复默认”清除目录锁定\n\n"
+                "【目录代号（支持自然口语）】\n"
+                "• 1 / 一 / 目录1 / 1-信息 : 1-信息收集/\n"
+                "• 2 / 二 / 目录2 / 2-价值 : 2-价值信息/\n"
+                "• 3 / 三 / 目录3 / 3-设计 : 3-设计实施/\n"
+                "• 4 / 四 / 目录4 / 4-商务 : 4-商务管理/\n"
+                "• 5 / 五 / 目录5 / 5-生活 : 5-生活随笔/\n"
+                "• 6 / 六 / 目录6 / 6-内容 : 6-内容记录/\n"
+                f"• 9 / 九 / 稍后 / inbox : 9-稍后处理/ (当前默认：{self.r2.default_folder}/)\n"
+                "• 发送“恢复默认”清除会话目录锁定\n\n"
                 "【核心功能】\n"
-                "• 网页归档：发送链接或卡片，正文与配图自动本地化\n"
+                f"• 网页归档：发送单行/多行 URL 或卡片后等待 {int(self.url_wait_seconds)} 秒；"
+                "期间发送目录指令立即归档，继续发 URL 则重新计时，超时未发指令则自动存入默认目录\n"
                 "• 随手记：发送普通文本，生成带 Properties 的 Markdown\n"
                 "• 状态查询：发送“状态”或“pwd”查看当前目录绑定\n"
                 "• 智能问答：/hermes <问题> 咨询 AI 大脑"
@@ -375,11 +529,14 @@ class MessageDispatcher:
             session_folder = self.pending_mgr.get_session_folder(external_userid)
             curr_folder = session_folder or self.r2.default_folder
             lock_desc = "会话锁定" if session_folder else "默认未锁定"
+            pending_batch = self.pending_url_batches.get(external_userid)
+            pending_count = len(pending_batch["items"]) if pending_batch else 0
             status_text = (
                 f"📊 当前系统状态\n"
                 f"📁 当前归档目录：{curr_folder}/ ({lock_desc})\n"
+                f"⏳ 等待指令中的链接：{pending_count} 条\n"
                 f"🗄 目标存储桶：{self.r2.bucket_name}\n\n"
-                f"💡 发送数字 1~6 随时切换目录，发送“恢复默认”清除锁定。"
+                f"💡 发送“设默认 9”或“锁定目录 2”可调整目录。"
             )
             await self.client.send_text_message(msg_kfid, external_userid, status_text)
             return
@@ -412,23 +569,43 @@ class MessageDispatcher:
                     )
                     return
 
-        # 4. 纯文本包含 URL 处理
-        url_found, remaining_instruction = extract_first_url(raw_text)
-        if url_found:
+        # 4. 单行或多行 URL 处理：进入用户等待队列并重置计时器（规则 1 / 2 / 3）
+        urls_found, remaining_instruction = extract_urls(raw_text)
+        if urls_found:
             req_folder, explicit_name = parse_companion_instruction(remaining_instruction, self.r2.alias_map)
-            session_folder = self.pending_mgr.get_session_folder(external_userid)
-            target_folder, routing_status = self.r2.resolve_folder(req_folder or session_folder)
-
-            await self._archive_url_content(
-                url=url_found,
-                fallback_title="",
-                explicit_name=explicit_name,
-                target_folder=target_folder,
-                routing_status=routing_status,
+            items = [
+                {
+                    "url": u,
+                    "fallback_title": "",
+                    "explicit_name": explicit_name if len(urls_found) == 1 else None,
+                    "msg_kfid": msg_kfid,
+                }
+                for u in urls_found
+            ]
+            self._enqueue_url_items(
+                external_userid=external_userid,
                 msg_kfid=msg_kfid,
-                external_userid=external_userid
+                items=items,
+                hint_folder=req_folder,
             )
             return
+
+        # 4.5 响应等待中的 URL 批次指令（规则 2：收到自然口语目录指令立即归档）
+        if external_userid in self.pending_url_batches:
+            if raw_text in ("取消", "不要保存", "放弃"):
+                batch = self.pending_url_batches.pop(external_userid, None)
+                if batch and batch.get("timer_task") and not batch["timer_task"].done():
+                    batch["timer_task"].cancel()
+                await self.client.send_text_message(msg_kfid, external_userid, "已取消本次待归档的链接。")
+                return
+            req_folder, explicit_title = parse_companion_instruction(raw_text, self.r2.alias_map)
+            if req_folder:
+                await self._flush_url_batch(
+                    external_userid=external_userid,
+                    override_folder=req_folder,
+                    explicit_title=explicit_title,
+                )
+                return
 
         # 5. 会话默认目录清除指令
         if raw_text in ("恢复默认", "取消当前目录", "不指定目录", "清除目录"):
@@ -483,29 +660,16 @@ class MessageDispatcher:
             )
             return
 
-        # 6.5 拦截孤立的目录别名/数字（防止误落库生成垃圾随手记）
-        if (raw_text in self.r2.alias_map) or (raw_text.lower() in self.r2.alias_map):
-            matched_folder, _ = self.r2.resolve_folder(raw_text)
+        # 6.5 拦截孤立的目录口语指令/代号（防止误落库生成垃圾随手记）
+        matched_folder = parse_folder_instruction(raw_text, self.r2.alias_map)
+        if matched_folder:
             pending_item = self.pending_mgr.get_pending(external_userid)
             if not pending_item:
                 warn_msg = (
-                    f"💡 收到目录代号【{matched_folder}/】，但未检测到随附文件或链接。\n\n"
+                    f"💡 收到目录指令【{matched_folder}/】，但未检测到待归档的链接或文件。\n\n"
                     f"• 若要锁定会话目录，请发送：锁定目录 {raw_text}\n"
+                    f"• 若要修改全局默认目录，请发送：设默认 {raw_text}\n"
                     f"• 若要归档随手记，请发送具体的文本内容。"
-                )
-                await self.client.send_text_message(msg_kfid, external_userid, warn_msg)
-                return
-
-        # 6.5 拦截孤立的目录代号（防止生成单字垃圾随手记）
-        alias_keys = [str(k).strip() for k in self.storage.alias_map.keys()]
-        if (raw_text in alias_keys) or (raw_text.lower() in [k.lower() for k in alias_keys]):
-            pending_item = self.pending_mgr.get_pending(external_userid)
-            if not pending_item:
-                target_f, _ = self.storage.resolve_folder(raw_text)
-                warn_msg = (
-                    f"💡 收到目录代号【{target_f}/】，但未检测到随附文章或文件。\n\n"
-                    f"• 若要锁定会话目录，请发送：锁定目录 {raw_text}\n"
-                    f"• 若要记录随手记，请发送具体的备忘内容。"
                 )
                 await self.client.send_text_message(msg_kfid, external_userid, warn_msg)
                 return
